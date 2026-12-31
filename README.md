@@ -21,7 +21,8 @@ The bot defaults are intentionally conservative:
 
 - `MAX_CONCURRENT_DOWNLOADS=1` covers the full media job through upload. Commands such as `/start` and `/status` still work during transfers.
 - Uploads stream from disk. Telegram write and read inactivity timeouts default to 60 and 90 seconds. A rejected format can fall back to a document. A timeout stops the transfer to avoid sending a duplicate.
-- Direct Reel links can fall back to yt-dlp if the Instagram lookup or media fetch fails. Profile requests still require Apify.
+- Instagram Reel links and recent Reel requests use Apify's Reels mode. Posts use Posts mode. Each request makes at most one actor run. Direct Reel and video post links can fall back to yt-dlp if the lookup or media fetch fails. Profile requests still require Apify.
+- Share links are resolved using the returned post ID. If Instagram returns no file, try opening the original post in a signed-out browser. The bot distinguishes confirmed restrictions from missing or temporarily unavailable media.
 - `MAX_UPLOAD_MB=49` avoids downloading files that Telegram is unlikely to accept.
 - `MAX_REELS_PER_REQUEST=5` keeps Apify usage bounded.
 - `DOWNLOAD_TTL_MINUTES=90` and `DOWNLOAD_MAX_TOTAL_MB=600` remove stale local media automatically.

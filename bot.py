@@ -152,6 +152,9 @@ CHILD_POST_KEYS = (
 SAFE_QUERY_KEYS = {"v", "t", "start", "end"}
 YOUTUBE_SINGLE_VIDEO_QUERY_KEYS = {"v", "t", "start", "end"}
 MAX_MEDIA_GROUP_ITEMS = 10
+INSTAGRAM_PERMALINK = re.compile(
+    r"^/(?:(?!share/)[\w.]+/)?(?P<kind>reels?|p|tv)/(?P<code>[A-Za-z0-9_-]+)/?$"
+)
 
 download_slots = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 active_chat_ids: set[int] = set()
@@ -433,10 +436,24 @@ def _is_instagram_url(url: str) -> bool:
     return _hostname(url) in {"instagram.com", "m.instagram.com"}
 
 
+def _is_reel_request(url: str) -> bool:
+    path = urlparse(url).path
+    link = INSTAGRAM_PERMALINK.fullmatch(path)
+    return bool(
+        (link and link["kind"] in {"reel", "reels"})
+        or path.startswith("/share/reel/")
+        or re.fullmatch(r"/[\w.]+/reels/?", path)
+    )
+
+
 def _normalize_download_url(url: str) -> str:
     if _is_instagram_url(url):
         parsed = urlparse(url)
         path = parsed.path.rstrip("/") + "/"
+        link = INSTAGRAM_PERMALINK.fullmatch(path)
+        if link:
+            kind = "reel" if link["kind"] == "reels" else link["kind"]
+            return f"https://www.instagram.com/{kind}/{link['code']}/"
         # Keep parameters needed by redirect links, but strip sharing tags.
         query = urlencode([
             (key, value) for key, value in parse_qsl(parsed.query)
@@ -1130,9 +1147,10 @@ def _apify_client() -> ApifyClient:
 
 
 def fetch_instagram_items(direct_urls: Iterable[str], limit: int) -> list[dict]:
+    urls = list(direct_urls)
     run_input = {
-        "directUrls": list(direct_urls),
-        "resultsType": "posts",
+        "directUrls": urls,
+        "resultsType": "reels" if urls and all(map(_is_reel_request, urls)) else "posts",
         "resultsLimit": limit,
         "searchLimit": 1,
     }
@@ -1157,7 +1175,9 @@ def fetch_instagram_items(direct_urls: Iterable[str], limit: int) -> list[dict]:
     if not run.default_dataset_id:
         raise RuntimeError("Apify actor finished without a dataset.")
 
-    return list(client.dataset(run.default_dataset_id).iterate_items(timeout="medium"))
+    rows = list(client.dataset(run.default_dataset_id).iterate_items(timeout="medium"))
+    logger.info("Instagram %s lookup returned %d rows", run_input["resultsType"], len(rows))
+    return rows
 
 
 def _first_url(data: dict, keys: Iterable[str]) -> str | None:
@@ -1261,6 +1281,41 @@ def media_items_from_apify_item(item: dict, prefix: str = "Instagram media") -> 
         seen.add(media.url)
         unique_items.append(media)
     return unique_items
+
+
+def _reel_video(item: dict, prefix: str = "Instagram Reel") -> MediaItem | None:
+    # A Reel can include a top-level MP4 and nested artwork or previews.
+    caption = _caption_from_apify_item(item, prefix)
+    for row in (item, *_nested_children(item)):
+        for media in _media_from_single_item(row, caption, "reel"):
+            if media.kind == "video":
+                return media
+    return None
+
+
+def _instagram_error_message(error: str) -> str:
+    detail = error.lower()
+    if any(key in detail for key in ("private account", "private profile", "private_profile",
+                                     "private post", "only available for registered users who follow")):
+        return "Instagram limits this post to followers. Send a public Reel or post instead."
+    if "restricted video" in detail or "age-restricted" in detail:
+        return "Instagram restricts access to this video. Try another public Reel."
+    if "http error 429" in detail or "too many requests" in detail or "exceeded the rate-limit" in detail:
+        return "Instagram is temporarily limiting requests. Wait a few minutes before resending the link."
+    if "invalid_input_url" in detail or "unsupported url" in detail:
+        return "I couldn't read this Instagram link. Open the original post and use Share → Copy link."
+    if "there is no video" in detail:
+        return "I couldn't find a video on this post. If you meant to send a Reel, copy its own link."
+    if detail == "not found" or "post not found" in detail or "has been deleted" in detail:
+        return "Instagram couldn't find this post. Check that it still opens, then copy a fresh link."
+    if "timed out" in detail or "unreachable" in detail or "connection" in detail:
+        return "I couldn't reach Instagram to get the file. Please resend the link in a few minutes."
+    if "redirected to the login page" in detail:
+        return "Instagram sent me to a login page. Try a post that opens in a signed-out browser."
+    return (
+        "Instagram didn't return a downloadable file. Open the link in a private browser window "
+        "while signed out. If it plays there, copy the original post link and try again in a few minutes."
+    )
 
 
 def cleanup_downloads() -> dict:
@@ -1502,20 +1557,39 @@ async def handle_instagram_url(update: Update, context: ContextTypes.DEFAULT_TYP
         await progress.delete()
         return
 
-    await progress.set("Reading Instagram post")
-    is_reel = bool(re.fullmatch(r"/(?:reel|reels|tv)/[\w-]+/?", urlparse(url).path))
+    is_reel = _is_reel_request(url)
+    path = urlparse(url).path
+    link = INSTAGRAM_PERMALINK.fullmatch(path)
+    fallback_url = url if link else None
+    await progress.set("Reading Instagram Reel" if is_reel else "Reading Instagram post")
+    reason = "empty results"
     try:
         items = await asyncio.to_thread(fetch_instagram_items, [url], 1)
     except Exception as exc:
-        if not is_reel:
-            raise
-        logger.warning("Instagram lookup failed (%s), trying direct Reel", type(exc).__name__)
+        reason = type(exc).__name__
         items = []
     for item in items:
-        if not isinstance(item, dict) or item.get("error"):
+        if not isinstance(item, dict):
+            reason = "invalid result"
             continue
-        media_items = media_items_from_apify_item(item)
-        if not media_items or (is_reel and not any(media.kind == "video" for media in media_items)):
+        if item.get("error"):
+            code = str(item["error"]).lower()
+            reason = code if code in {"no_items", "invalid_input_url", "private_profile", "not_found"} else "error row"
+            continue
+        shortcode = item.get("shortCode") or item.get("shortcode")
+        if link and shortcode and shortcode != link["code"]:
+            reason = "different post"
+            continue
+        if path.startswith("/share/") and isinstance(shortcode, str) and re.fullmatch(r"[\w-]+", shortcode):
+            # A share token isn't a post ID. Use the resolved code from Instagram.
+            fallback_url = f"https://www.instagram.com/p/{shortcode}/"
+        if is_reel:
+            video = _reel_video(item)
+            media_items = [video] if video else []
+        else:
+            media_items = media_items_from_apify_item(item)
+        if not media_items:
+            reason = "missing video" if is_reel else "missing media"
             continue
 
         total = len(media_items)
@@ -1526,19 +1600,25 @@ async def handle_instagram_url(update: Update, context: ContextTypes.DEFAULT_TYP
             await process_and_send_media_items(update, context, media_items, progress)
         except requests.RequestException as exc:
             # Only the CDN fetch uses requests. Never repeat a Telegram upload.
-            if not is_reel:
+            if not fallback_url or len(media_items) != 1 or media_items[0].kind != "video":
                 raise
-            logger.warning("Reel CDN fetch failed (%s), trying direct Reel", type(exc).__name__)
+            reason = f"CDN {type(exc).__name__}"
             break
         await progress.delete()
         return
 
-    if is_reel:
-        await progress.set("Downloading Reel directly")
-        await process_and_send_url(update, context, url, progress)
+    if reason in {"private_profile", "not_found"}:
+        logger.info("Instagram lookup stopped (%s)", reason)
+        await progress.finish(_instagram_error_message(reason.replace("_", " ")))
+    elif fallback_url:
+        logger.warning("Instagram lookup unusable (%s), trying direct download", reason)
+        await progress.set("Trying the original Instagram link")
+        await process_and_send_url(update, context, fallback_url, progress)
         await progress.delete()
+    elif path.startswith("/share/"):
+        await progress.finish("I couldn't resolve that share link. Open the original Reel or post and copy its link.")
     else:
-        await progress.finish("No downloadable Instagram media was found.")
+        await progress.finish("No media came back. Send a public post link or use @username 3 for recent Reels.")
 
 
 async def handle_reels(update: Update, context: ContextTypes.DEFAULT_TYPE, username: str, count: int, progress: ProgressMessage) -> None:
@@ -1550,14 +1630,20 @@ async def handle_reels(update: Update, context: ContextTypes.DEFAULT_TYPE, usern
     items = await asyncio.to_thread(fetch_instagram_items, [f"https://www.instagram.com/{username}/reels/"], count)
 
     sent = 0
+    seen = set()
     for item in items:
-        media_items = media_items_from_apify_item(item, prefix=f"Reel {sent + 1}/{count}")
-        for media in media_items[:1]:
-            sent += 1
-            media.label = f"reel {sent}/{count}"
-            await process_and_send_media_item(update, context, media, progress)
-            if sent >= count:
-                break
+        if not isinstance(item, dict) or item.get("error"):
+            continue
+        media = _reel_video(item, prefix=f"Reel {sent + 1}/{count}")
+        if not media:
+            continue
+        key = item.get("shortCode") or item.get("shortcode") or media.url
+        if key in seen:
+            continue
+        seen.add(key)
+        media.label = f"reel {sent + 1}/{count}"
+        await process_and_send_media_item(update, context, media, progress)
+        sent += 1
         if sent >= count:
             break
 
@@ -1652,7 +1738,12 @@ async def _run_media_job(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 "Try again once; if it repeats, this clip needs a stronger worker."
             )
         except yt_dlp.utils.DownloadError as exc:
-            stage = "yt_cookies" if _is_youtube_url(_request_url(text) or "") and _youtube_error_needs_cookies(exc) else "yt_dlp"
+            source_url = _request_url(text) or ""
+            if _is_instagram_url(source_url):
+                record_failure(update, text, exc, "instagram_download")
+                await progress.finish(_instagram_error_message(str(exc)))
+                return
+            stage = "yt_cookies" if _is_youtube_url(source_url) and _youtube_error_needs_cookies(exc) else "yt_dlp"
             record_failure(update, text, exc, stage)
             if stage == "yt_cookies":
                 await progress.finish(
@@ -1661,7 +1752,11 @@ async def _run_media_job(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     "Set YTDLP_COOKIES_B64 from a Netscape YouTube cookie export and retry."
                 )
             else:
-                await progress.finish("Could not download that link. It may be private, blocked, age-gated, or need cookies.")
+                await progress.finish("I couldn't retrieve a video. Try a direct link to a public video or post.")
+        except requests.RequestException as exc:
+            # Signed CDN URLs can appear in exception text. Keep them out of logs.
+            record_failure(update, text, RuntimeError(type(exc).__name__), "media_fetch")
+            await progress.finish("I found the post, but the media server didn't send the file. Try a fresh link in a few minutes.")
         except TelegramError as exc:
             record_failure(update, text, exc, "telegram_upload")
             await progress.finish(

@@ -107,6 +107,20 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m for m, body in self.calls if b"sample-video-bytes" in body],
                          ["sendVideo", "sendDocument"])
 
+    async def test_ambiguous_instagram_failure_gets_actionable_telegram_reply(self):
+        failure = bot.yt_dlp.utils.DownloadError(
+            "ERROR: [Instagram] Example: Requested content is not available, rate-limit reached or login required. "
+            "Use --cookies-from-browser or --cookies for the authentication."
+        )
+        with patch.object(bot, "download_media_item", side_effect=failure):
+            await bot.handle_url(self.update("https://www.instagram.com/reel/Example/", 1), self.context)
+        edits = [parse_qs(body.decode())["text"][0] for method, body in self.calls if method == "editMessageText"]
+        self.assertIn("while signed out", edits[-1])
+        self.assertNotIn("cookies", edits[-1])
+        self.assertNotIn("YouTube", edits[-1])
+        self.assertEqual(bot.read_failures(1)[0]["stage"], "instagram_download")
+        self.assertFalse(bot.active_chat_ids)
+
     async def test_album_timeout_does_not_retry_individually(self):
         results = [self.fake_download(None, self.root / str(i)) for i in range(2)]
         self.release.set()
