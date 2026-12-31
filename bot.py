@@ -12,7 +12,7 @@ import tempfile
 import time
 import traceback
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Iterable
@@ -22,7 +22,7 @@ import requests
 import yt_dlp
 from apify_client import ApifyClient
 from dotenv import load_dotenv
-from telegram import InputMediaPhoto, InputMediaVideo, Update
+from telegram import InputFile, InputMediaPhoto, InputMediaVideo, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -90,8 +90,8 @@ PROGRESS_INTERVAL_SECONDS = float(os.getenv("PROGRESS_INTERVAL_SECONDS", "0.9"))
 PROGRESS_FRAMES = tuple(os.getenv("PROGRESS_FRAMES", ">>>>>-----"))
 REQUEST_TIMEOUT_SECONDS = int(os.getenv("REQUEST_TIMEOUT_SECONDS", "90"))
 TELEGRAM_CONNECT_TIMEOUT_SECONDS = float(os.getenv("TELEGRAM_CONNECT_TIMEOUT_SECONDS", "30"))
-TELEGRAM_READ_TIMEOUT_SECONDS = float(os.getenv("TELEGRAM_READ_TIMEOUT_SECONDS", "180"))
-TELEGRAM_WRITE_TIMEOUT_SECONDS = float(os.getenv("TELEGRAM_WRITE_TIMEOUT_SECONDS", "300"))
+TELEGRAM_READ_TIMEOUT_SECONDS = float(os.getenv("TELEGRAM_READ_TIMEOUT_SECONDS", "90"))
+TELEGRAM_WRITE_TIMEOUT_SECONDS = float(os.getenv("TELEGRAM_WRITE_TIMEOUT_SECONDS", "60"))
 TELEGRAM_POOL_TIMEOUT_SECONDS = float(os.getenv("TELEGRAM_POOL_TIMEOUT_SECONDS", "30"))
 YTDLP_FORMAT = os.getenv(
     "YTDLP_FORMAT",
@@ -429,7 +429,20 @@ def _sanitize_url(url: str) -> str:
     return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", urlencode(safe_query), ""))
 
 
+def _is_instagram_url(url: str) -> bool:
+    return _hostname(url) in {"instagram.com", "m.instagram.com"}
+
+
 def _normalize_download_url(url: str) -> str:
+    if _is_instagram_url(url):
+        parsed = urlparse(url)
+        path = parsed.path.rstrip("/") + "/"
+        # Keep parameters needed by redirect links, but strip sharing tags.
+        query = urlencode([
+            (key, value) for key, value in parse_qsl(parsed.query)
+            if key not in {"igsh", "igshid"} and not key.startswith("utm_")
+        ])
+        return urlunparse(("https", "www.instagram.com", path, "", query, ""))
     if not _is_youtube_url(url):
         return url
     parsed = urlparse(url)
@@ -649,7 +662,7 @@ def _build_ydl_opts(
         "format": format_selector or YTDLP_FORMAT,
         "format_sort": ["res:720", "ext:mp4:m4a"],
         "paths": {"home": str(job_dir)},
-        "outtmpl": {"default": "%(extractor_key)s-%(id)s.%(ext)s"},
+        "outtmpl": {"default": "%(extractor_key)s-%(id).80s.%(ext)s"},
         "merge_output_format": "mp4",
         "prefer_ffmpeg": True,
         "keepvideo": False,
@@ -1064,7 +1077,8 @@ def _download_with_ydlp(
 
 
 def download_video(url: str, job_dir: Path, caption: str | None = None) -> DownloadResult:
-    if "scontent" in url or "cdninstagram" in url:
+    host = _hostname(url)
+    if host.endswith((".cdninstagram.com", ".fbcdn.net")) or host in {"cdninstagram.com", "fbcdn.net"}:
         return _download_direct_media(url, job_dir, caption or "Video", "video")
 
     if not _is_youtube_url(url):
@@ -1112,7 +1126,7 @@ def download_media_item(item: MediaItem, job_dir: Path) -> DownloadResult:
 def _apify_client() -> ApifyClient:
     if not APIFY_TOKEN:
         raise MissingConfigError("APIFY_TOKEN is not set.")
-    return ApifyClient(APIFY_TOKEN)
+    return ApifyClient(APIFY_TOKEN, max_retries=1)
 
 
 def fetch_instagram_items(direct_urls: Iterable[str], limit: int) -> list[dict]:
@@ -1123,21 +1137,27 @@ def fetch_instagram_items(direct_urls: Iterable[str], limit: int) -> list[dict]:
         "searchLimit": 1,
     }
     client = _apify_client()
-    call_kwargs = {"run_input": run_input, "logger": None}
+    start_kwargs = {
+        "run_input": run_input,
+        "run_timeout": timedelta(seconds=120),
+    }
     if APIFY_MAX_CHARGE_USD:
-        call_kwargs["max_total_charge_usd"] = Decimal(APIFY_MAX_CHARGE_USD)
+        start_kwargs["max_total_charge_usd"] = Decimal(APIFY_MAX_CHARGE_USD)
 
-    run = client.actor(APIFY_INSTAGRAM_ACTOR).call(**call_kwargs)
+    # The SDK's combined call() waits without an HTTP timeout during polling.
+    started = client.actor(APIFY_INSTAGRAM_ACTOR).start(**start_kwargs)
+    run = client.run(started.id).wait_for_finish(
+        wait_duration=timedelta(seconds=135), timeout=timedelta(seconds=150)
+    )
     if run is None:
         raise RuntimeError("Apify actor did not return a run.")
 
-    dataset_id = getattr(run, "default_dataset_id", None)
-    if dataset_id is None and isinstance(run, dict):
-        dataset_id = run.get("defaultDatasetId")
-    if not dataset_id:
+    if run.status != "SUCCEEDED":
+        raise RuntimeError(f"Apify actor did not finish successfully ({run.status}).")
+    if not run.default_dataset_id:
         raise RuntimeError("Apify actor finished without a dataset.")
 
-    return list(client.dataset(dataset_id).iterate_items())
+    return list(client.dataset(run.default_dataset_id).iterate_items(timeout="medium"))
 
 
 def _first_url(data: dict, keys: Iterable[str]) -> str | None:
@@ -1207,6 +1227,9 @@ def _media_from_single_item(data: dict, caption: str, label: str) -> list[MediaI
     if video_url:
         items.append(MediaItem(url=video_url, kind="video", caption=caption, label=label))
         return items
+
+    if data.get("type") == "Video" or data.get("is_video") is True:
+        return []  # A video's displayUrl is only a poster.
 
     photo_url = _first_url(data, PHOTO_URL_KEYS)
     if photo_url:
@@ -1284,9 +1307,14 @@ def cleanup_downloads() -> dict:
 
 
 def directory_size(path: Path) -> int:
-    if not path.exists():
-        return 0
-    return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+    total = 0
+    for item in path.rglob("*"):
+        try:
+            if item.is_file():
+                total += item.stat().st_size
+        except FileNotFoundError:
+            pass  # A concurrent download just finished.
+    return total
 
 
 def _telegram_timeout_kwargs() -> dict[str, float]:
@@ -1308,11 +1336,12 @@ async def send_download(
     file_size = result.file_path.stat().st_size
     effect_kwargs = {"message_effect_id": message_effect_id} if message_effect_id else {}
     with result.file_path.open("rb") as media_file:
+        upload = InputFile(media_file, read_file_handle=False)
         try:
             if result.kind == "photo" and file_size <= SEND_AS_DOCUMENT_BYTES:
                 sent_message = await context.bot.send_photo(
                     chat_id=chat_id,
-                    photo=media_file,
+                    photo=upload,
                     caption=caption[:1024],
                     **_telegram_timeout_kwargs(),
                     **effect_kwargs,
@@ -1322,7 +1351,7 @@ async def send_download(
             if result.kind == "video" and file_size <= SEND_AS_DOCUMENT_BYTES:
                 sent_message = await context.bot.send_video(
                     chat_id=chat_id,
-                    video=media_file,
+                    video=upload,
                     caption=caption[:1024],
                     supports_streaming=True,
                     **_telegram_timeout_kwargs(),
@@ -1330,13 +1359,13 @@ async def send_download(
                 )
                 record_bot_messages(chat_id, sent_message)
                 return
-        except TelegramError as exc:
+        except BadRequest as exc:
             logger.info("Inline media upload failed, retrying as document: %s", exc)
 
         media_file.seek(0)
         sent_message = await context.bot.send_document(
             chat_id=chat_id,
-            document=media_file,
+            document=upload,
             caption=caption[:1024],
             **_telegram_timeout_kwargs(),
             **effect_kwargs,
@@ -1368,6 +1397,7 @@ async def send_media_group(
             for index, result in enumerate(chunk):
                 media_file = result.file_path.open("rb")
                 files.append(media_file)
+                upload = InputFile(media_file, attach=True, read_file_handle=False)
                 caption = _result_caption(result)[:1024] if index == 0 else None
                 if caption and total_chunks > 1:
                     part_label = (
@@ -1376,9 +1406,9 @@ async def send_media_group(
                     )
                     caption = _trim_caption(f"{part_label}\n\n{caption}", limit=1024)
                 if result.kind == "photo":
-                    media.append(InputMediaPhoto(media=media_file, caption=caption))
+                    media.append(InputMediaPhoto(media=upload, caption=caption))
                 else:
-                    media.append(InputMediaVideo(media=media_file, caption=caption, supports_streaming=True))
+                    media.append(InputMediaVideo(media=upload, caption=caption, supports_streaming=True))
             effect_kwargs = {"message_effect_id": message_effect_id} if message_effect_id else {}
             sent_messages = await context.bot.send_media_group(
                 chat_id=chat_id,
@@ -1388,7 +1418,7 @@ async def send_media_group(
             )
             record_bot_messages(chat_id, sent_messages)
             sent_any = True
-        except TelegramError as exc:
+        except BadRequest as exc:
             logger.info("Media group upload failed: %s", exc)
             if sent_any:
                 raise
@@ -1415,31 +1445,31 @@ async def process_and_send_media_items(
     job_dir = Path(tempfile.mkdtemp(prefix="job-", dir=DOWNLOAD_ROOT))
     results: list[DownloadResult] = []
     try:
-        async with download_slots:
-            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
-            for index, item in enumerate(items, start=1):
-                item_dir = job_dir / f"item-{index}"
-                await progress.set(f"Downloading {item.label}")
-                result = await asyncio.to_thread(download_media_item, item, item_dir)
-                if result.kind == "video" and await asyncio.to_thread(_video_needs_transcode, result.file_path):
-                    await progress.set(f"Converting {item.label} for Telegram")
-                    result = await asyncio.to_thread(_normalize_download_result, result)
-                results.append(result)
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+        for index, item in enumerate(items, start=1):
+            item_dir = job_dir / f"item-{index}"
+            await progress.set(f"Downloading {item.label}")
+            result = await asyncio.to_thread(download_media_item, item, item_dir)
+            if result.kind == "video" and await asyncio.to_thread(_video_needs_transcode, result.file_path):
+                await progress.set(f"Converting {item.label} for Telegram")
+                result = await asyncio.to_thread(_normalize_download_result, result)
+            results.append(result)
 
         if len(results) > 1:
             part_count = (len(results) + MAX_MEDIA_GROUP_ITEMS - 1) // MAX_MEDIA_GROUP_ITEMS
             part_note = f" in {part_count} parts" if part_count > 1 else ""
             await progress.set(f"Uploading album {len(results)} item(s){part_note}")
             if await send_media_group(context, chat_id, results, message_effect_id=message_effect_id):
+                logger.info("Telegram confirmed album delivery (%d items)", len(results))
                 return
 
         for index, result in enumerate(results, start=1):
             suffix = f" {index}/{len(results)}" if len(results) > 1 else ""
             await progress.set(f"Uploading media{suffix}")
             await send_download(context, chat_id, result, message_effect_id=message_effect_id)
+            logger.info("Telegram confirmed %s delivery (%d bytes)", result.kind, result.file_path.stat().st_size)
     finally:
         shutil.rmtree(job_dir, ignore_errors=True)
-        await asyncio.to_thread(cleanup_downloads)
 
 
 async def process_and_send_media_item(
@@ -1469,25 +1499,46 @@ async def handle_instagram_url(update: Update, context: ContextTypes.DEFAULT_TYP
     if not APIFY_TOKEN:
         await progress.set("Apify not configured, trying direct download")
         await process_and_send_url(update, context, url, progress)
+        await progress.delete()
         return
 
     await progress.set("Reading Instagram post")
-    items = await asyncio.to_thread(fetch_instagram_items, [url], 1)
+    is_reel = bool(re.fullmatch(r"/(?:reel|reels|tv)/[\w-]+/?", urlparse(url).path))
+    try:
+        items = await asyncio.to_thread(fetch_instagram_items, [url], 1)
+    except Exception as exc:
+        if not is_reel:
+            raise
+        logger.warning("Instagram lookup failed (%s), trying direct Reel", type(exc).__name__)
+        items = []
     for item in items:
+        if not isinstance(item, dict) or item.get("error"):
+            continue
         media_items = media_items_from_apify_item(item)
-        if not media_items:
-            await progress.finish("No downloadable Instagram media was found.")
-            return
+        if not media_items or (is_reel and not any(media.kind == "video" for media in media_items)):
+            continue
 
         total = len(media_items)
         await progress.set(f"Found Instagram album: {total} item(s)" if total > 1 else "Found Instagram media")
         for index, media in enumerate(media_items, start=1):
             media.label = f"{media.label} {index}/{total}" if total > 1 else media.label
-        await process_and_send_media_items(update, context, media_items, progress)
+        try:
+            await process_and_send_media_items(update, context, media_items, progress)
+        except requests.RequestException as exc:
+            # Only the CDN fetch uses requests. Never repeat a Telegram upload.
+            if not is_reel:
+                raise
+            logger.warning("Reel CDN fetch failed (%s), trying direct Reel", type(exc).__name__)
+            break
         await progress.delete()
         return
 
-    await progress.finish("No downloadable Instagram media was found.")
+    if is_reel:
+        await progress.set("Downloading Reel directly")
+        await process_and_send_url(update, context, url, progress)
+        await progress.delete()
+    else:
+        await progress.finish("No downloadable Instagram media was found.")
 
 
 async def handle_reels(update: Update, context: ContextTypes.DEFAULT_TYPE, username: str, count: int, progress: ProgressMessage) -> None:
@@ -1521,23 +1572,35 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     chat_id = update.message.chat_id
-    text = update.message.text.strip()
-
     async with active_chat_lock:
-        if chat_id in active_chat_ids:
-            await tracked_reply(
-                update,
-                "Still processing the previous request. Wait for upload or failure before sending another link.",
-                **_message_effect_kwargs(update),
-            )
-            return
-        active_chat_ids.add(chat_id)
+        busy = chat_id in active_chat_ids
+        if not busy:
+            active_chat_ids.add(chat_id)
+
+    if busy:
+        await tracked_reply(
+            update,
+            "Still processing the previous request. Wait for upload or failure before sending another link.",
+            **_message_effect_kwargs(update),
+        )
+        return
 
     try:
-        cleanup = await asyncio.to_thread(cleanup_downloads)
-        if cleanup["removed_count"]:
-            logger.info("Cleaned %s stale download files", cleanup["removed_count"])
+        # Limit the entire job, including the actor lookup and Telegram upload.
+        async with download_slots:
+            await _run_media_job(update, context)
+    finally:
+        async with active_chat_lock:
+            active_chat_ids.discard(chat_id)
+            if not active_chat_ids:
+                await asyncio.to_thread(cleanup_downloads)
 
+
+async def _run_media_job(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.message.chat_id
+    text = update.message.text.strip()
+    progress = None
+    try:
         loader_message = await send_loader(
             context,
             chat_id,
@@ -1567,7 +1630,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 return
 
             url = _normalize_download_url(match.group(0).rstrip(".,)"))
-            if "instagram.com" in url:
+            if _is_instagram_url(url):
                 await handle_instagram_url(update, context, url, progress)
             else:
                 await progress.set("Analyzing link with yt-dlp")
@@ -1589,7 +1652,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 "Try again once; if it repeats, this clip needs a stronger worker."
             )
         except yt_dlp.utils.DownloadError as exc:
-            stage = "yt_cookies" if _youtube_error_needs_cookies(exc) else "yt_dlp"
+            stage = "yt_cookies" if _is_youtube_url(_request_url(text) or "") and _youtube_error_needs_cookies(exc) else "yt_dlp"
             record_failure(update, text, exc, stage)
             if stage == "yt_cookies":
                 await progress.finish(
@@ -1610,8 +1673,8 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             logger.exception("Unexpected error while handling request")
             await progress.finish("Something went wrong while downloading that media.")
     finally:
-        async with active_chat_lock:
-            active_chat_ids.discard(chat_id)
+        if progress and not progress.done.is_set():
+            await progress.finish()
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1624,6 +1687,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Use /demo to preview the progress HUD or /clean 30 to remove recent bot clutter.",
         **_message_effect_kwargs(update),
     )
+    logger.info("Replied to /start")
 
 
 async def demo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1659,19 +1723,19 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
 
-    cleanup = await asyncio.to_thread(cleanup_downloads)
+    # Status can run during a transfer. Never remove a live job's files.
     disk = shutil.disk_usage(DOWNLOAD_ROOT)
     uptime = int(time.time() - STARTED_AT)
     minutes, seconds = divmod(uptime, 60)
     hours, minutes = divmod(minutes, 60)
-    download_size = directory_size(DOWNLOAD_ROOT)
+    download_size = await asyncio.to_thread(directory_size, DOWNLOAD_ROOT)
 
     lines = [
         "Bot status",
         f"Uptime: {hours}h {minutes}m {seconds}s",
         f"Disk free: {_format_bytes(disk.free)} / {_format_bytes(disk.total)}",
         f"Download cache: {_format_bytes(download_size)}",
-        f"Cleanup removed: {cleanup['removed_count']} file(s), {_format_bytes(cleanup['removed_bytes'])}",
+        f"Active or queued media requests: {len(active_chat_ids)}",
         f"Max upload: {MAX_UPLOAD_MB} MB (Telegram cloud cap: 50 MB)",
         f"Max concurrent downloads: {MAX_CONCURRENT_DOWNLOADS}",
         f"Max reels/request: {MAX_REELS_PER_REQUEST}",
@@ -1836,6 +1900,18 @@ async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+def register_handlers(application: Application) -> None:
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("demo", demo))
+    application.add_handler(CommandHandler("status", status))
+    application.add_handler(CommandHandler("failures", failures))
+    application.add_handler(CommandHandler("clean", clean))
+    application.add_handler(CommandHandler(["fileid", "loaderid", "id"], fileid))
+    application.add_handler(CommandHandler("whoami", whoami))
+    # A stalled media transfer must never hold up command handling.
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url, block=False))
+
+
 def main() -> None:
     token = os.getenv("BOT_TOKEN")
     if not token:
@@ -1845,14 +1921,7 @@ def main() -> None:
     cleanup_downloads()
 
     application = Application.builder().token(token).build()
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("demo", demo))
-    application.add_handler(CommandHandler("status", status))
-    application.add_handler(CommandHandler("failures", failures))
-    application.add_handler(CommandHandler("clean", clean))
-    application.add_handler(CommandHandler(["fileid", "loaderid", "id"], fileid))
-    application.add_handler(CommandHandler("whoami", whoami))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
+    register_handlers(application)
     application.run_polling(drop_pending_updates=True)
 
 

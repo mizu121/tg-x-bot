@@ -19,7 +19,9 @@ Do not commit `.env`, cookie files, Telegram tokens, Apify tokens, or Instagram 
 
 The bot defaults are intentionally conservative:
 
-- `MAX_CONCURRENT_DOWNLOADS=1` prevents multiple large downloads from filling a small server.
+- `MAX_CONCURRENT_DOWNLOADS=1` covers the full media job through upload. Commands such as `/start` and `/status` still work during transfers.
+- Uploads stream from disk. Telegram write and read inactivity timeouts default to 60 and 90 seconds. A rejected format can fall back to a document. A timeout stops the transfer to avoid sending a duplicate.
+- Direct Reel links can fall back to yt-dlp if the Instagram lookup or media fetch fails. Profile requests still require Apify.
 - `MAX_UPLOAD_MB=49` avoids downloading files that Telegram is unlikely to accept.
 - `MAX_REELS_PER_REQUEST=5` keeps Apify usage bounded.
 - `DOWNLOAD_TTL_MINUTES=90` and `DOWNLOAD_MAX_TOTAL_MB=600` remove stale local media automatically.
@@ -51,7 +53,7 @@ Paid download APIs are usually wrappers around the same moving target, so they a
 ## Bot commands
 
 - `/start` shows basic usage.
-- `/status` shows uptime, disk, cleanup, and config limits without exposing tokens.
+- `/status` shows uptime, disk usage, active or queued media requests, and config limits without exposing tokens.
 - `/whoami` shows your Telegram chat/user ID for `ADMIN_CHAT_IDS`.
 - `/failures 10` shows recent failure logs for admins.
 - `/failures clear` clears stale failure logs for admins.
@@ -67,6 +69,8 @@ python3.12 -m venv .venv
 pip install -r requirements.txt
 python bot.py
 ```
+
+Run the offline tests with `python -m unittest discover -v`. They simulate Telegram uploads without a real bot token.
 
 ## Docker run
 
